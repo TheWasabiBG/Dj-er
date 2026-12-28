@@ -31,6 +31,8 @@ type Reply = Response<Box<dyn Read + Send>>;
 fn main() {
     let downloads = tools::downloads_dir();
     fs::create_dir_all(&downloads).unwrap_or_else(|error| panic!("{}: {error}", downloads.display()));
+    // Sounds of an earlier start, which may have had the same process number.
+    let _ = fs::remove_dir_all(download::sounds_dir());
     let app = Arc::new(App { queue: Queue::new(|| {}, true), settings: Mutex::new(Settings::load()) });
     app.queue.prepare_tools();
     let address = std::env::var("DJER_ADDRESS").unwrap_or_else(|_| "0.0.0.0:8080".into());

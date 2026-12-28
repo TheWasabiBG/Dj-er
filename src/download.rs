@@ -453,7 +453,7 @@ impl Queue {
         // Every browser plays M4A and MP3.
         command
             .args(["--newline", "--no-playlist", "--progress", "--progress-template", PROGRESS, "--print", "after_move:SOUND\t%(duration|0)s\t%(filepath)s"])
-            .args(["-f", "ba[ext=m4a]/ba[ext=mp3]/ba/b", "-o"])
+            .args(["--force-overwrites", "-f", "ba[ext=m4a]/ba[ext=mp3]/ba/b", "-o"])
             .arg(sounds_dir().join(name))
             .args(["--", &url]);
         let mut sound = None;
@@ -644,7 +644,7 @@ impl Queue {
     }
 }
 
-fn sounds_dir() -> PathBuf {
+pub fn sounds_dir() -> PathBuf {
     std::env::temp_dir().join(format!("djer-sounds-{}", std::process::id()))
 }
 

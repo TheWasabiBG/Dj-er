@@ -1166,7 +1166,8 @@ fn player_content(ui: &mut Ui, queue: &Queue, player: &Player, video: &Video, sc
         return;
     }
 
-    let mut at = scrub.unwrap_or(player.at);
+    // Whole seconds within the length, because the slider reports any value that it has to round as a change by the user.
+    let mut at = scrub.unwrap_or(player.at).min(player.length).floor();
     let line = ui.add_enabled_ui(player.loaded && player.length > 0.0, |ui| {
         ui.spacing_mut().slider_width = width;
         ui.spacing_mut().interact_size.y = 24.0;
