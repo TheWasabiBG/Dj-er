@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Djer</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<svg hidden>
+  <g id="i-tick"><path d="m3.500 8.500 3 3 6-7"/></g>
+  <g id="i-alert"><circle cx="8" cy="8" r="6.200"/><path d="M8 5v3.500M8 11v.1"/></g>
+  <g id="i-cross"><path d="m4 4 8 8M12 4l-8 8"/></g>
+  <g id="i-clock"><circle cx="8" cy="8" r="6.200"/><path d="M8 4.500V8l2.500 1.500"/></g>
+  <g id="i-gear"><path d="M2 5h6M12 5h2M2 11h2M8 11h6"/><circle cx="10" cy="5" r="2"/><circle cx="6" cy="11" r="2"/></g>
+  <g id="i-folder"><path d="M2 12.500v-9h4l1.500 1.500H14v7.500z"/></g>
+  <g id="i-play"><path d="M5.500 3.500v9l7-4.500z" fill="currentColor"/></g>
+  <g id="i-stop"><path d="M4.500 4.500h7v7h-7z" fill="currentColor"/></g>
+  <g id="i-save"><path d="M8 2.500v7.500M5 7.500l3 3 3-3M3 13.500h10"/></g>
+</svg>
+
+<div id="app">
+  <nav id="side" aria-label="Folders">
+    <div class="row">
+      <button id="logo" class="icon-btn" aria-label="Show the welcome again" title="Show the welcome again"><img src="icon.svg" alt="" width="32" height="32"></button>
+      <h2 class="grow">Djer</h2>
+      <button id="open-history" class="icon-btn" aria-label="History" title="History"><svg><use href="#i-clock"/></svg></button>
+      <button id="open-settings" class="icon-btn" aria-label="Settings" title="Settings"><svg><use href="#i-gear"/></svg></button>
+    </div>
+    <div id="folders" role="radiogroup" aria-label="Save to"></div>
+    <button id="new-folder" class="btn">New folder</button>
+  </nav>
+  <main>
+    <form id="add" class="row" autocomplete="off">
+      <input id="input" class="grow" aria-label="Link or search words" placeholder="Paste a link or search YouTube">
+      <select id="format" aria-label="Format">
+        <option value="MP4">MP4</option><option value="MP3">MP3</option><option value="WAV">WAV</option><option value="FLAC">FLAC</option>
+      </select>
+      <button id="add-button" class="btn" disabled>Add</button>
+      <p id="input-error" class="field-error" role="alert" hidden></p>
+    </form>
+    <div id="notice" role="status"></div>
+    <div id="list"></div>
+    <div id="empty" class="hint"><img src="icon.svg" alt="" width="64" height="64"><p>Paste a link or type a song above.</p></div>
+    <footer class="row">
+      <span id="chosen" class="hint grow cut" aria-live="polite">No videos selected</span>
+      <button id="download" class="btn btn-primary" disabled>Download</button>
+    </footer>
+  </main>
+</div>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <div class="row"><h2 id="settings-title" class="grow">Settings</h2><button class="icon-btn close" aria-label="Close" title="Close"><svg><use href="#i-cross"/></svg></button></div>
+  <label class="setting"><span>Appearance</span><select data-setting="look"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+  <fieldset class="setting"><legend>Colour</legend><span id="accents"></span></fieldset>
+  <label class="setting"><span>Animations</span><input type="checkbox" class="switch" data-setting="animations"></label>
+  <label class="setting"><span>Highest MP4 quality</span><select data-setting="height"><option value="0">Best</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select></label>
+  <label class="setting"><span>Cover picture on MP3 and FLAC</span><input type="checkbox" class="switch" data-setting="cover"></label>
+  <label class="setting"><span>Find BPM and key</span><input type="checkbox" class="switch" data-setting="analyse"></label>
+  <label class="setting"><span>Downloads at the same time</span><select data-setting="at_once"><option>1</option><option>2</option><option>3</option></select></label>
+  <div class="setting"><span id="version"></span><button id="replay" class="btn">Replay the welcome</button></div>
+</dialog>
+
+<dialog id="history" aria-labelledby="history-title">
+  <div class="row"><h2 id="history-title" class="grow">History</h2><button class="icon-btn close" aria-label="Close" title="Close"><svg><use href="#i-cross"/></svg></button></div>
+  <p id="history-empty" class="hint">Everything you download will be listed here.</p>
+  <div id="history-list"></div>
+  <button id="clear-history" class="btn btn-ghost btn-danger">Clear history</button>
+</dialog>
+
+<dialog id="folder" aria-labelledby="folder-title">
+  <form id="folder-form" class="stack" autocomplete="off">
+    <h2 id="folder-title">New folder</h2>
+    <div class="field"><label for="folder-name">Name</label><input id="folder-name" maxlength="60">
+      <p class="hint">It is made in Files, Downloads, Djer.</p>
+      <p id="folder-error" class="field-error" role="alert" hidden></p></div>
+    <div class="actions"><button type="button" class="btn btn-ghost close">Cancel</button><button class="btn btn-primary">Make folder</button></div>
+  </form>
+</dialog>
+
+<dialog id="welcome" aria-labelledby="welcome-title" data-theme="dark">
+  <canvas id="confetti" aria-hidden="true"></canvas>
+  <div id="scene">
+    <svg id="art" viewBox="0 0 256 300" width="190" aria-hidden="true">
+      <path d="M14 122a20 20 0 0 1 20-20h52a20 20 0 0 1 15 7l14 16h107a20 20 0 0 1 20 20v120H14z" fill="#8A2F0F"/>
+      <g id="lift"><g id="disc"><circle cx="128" cy="160" r="90" fill="#3A3A3A"/><g fill="none" stroke="#606060" stroke-width="4"><circle cx="128" cy="160" r="74"/><circle cx="128" cy="160" r="57"/></g>
+        <g fill="none" stroke="#909090" stroke-width="4"><path d="M202 160a74 74 0 0 1-22 52M54 160a74 74 0 0 1 22-52M185 160a57 57 0 0 1-17 40M71 160a57 57 0 0 1 17-40"/></g>
+        <circle cx="128" cy="160" r="38" fill="#FDBA74"/><path d="M117 141v38a3 3 0 0 0 4.600 2.500l29-19a3 3 0 0 0 0-5l-29-19a3 3 0 0 0-4.600 2.500z" fill="#141414"/></g></g>
+      <path d="M14 210a18 18 0 0 1 18-18h192a18 18 0 0 1 18 18v66a24 24 0 0 1-24 24H38a24 24 0 0 1-24-24z" fill="#EA580C"/>
+    </svg>
+    <h1 id="welcome-title">Djer</h1>
+    <div id="message" hidden><p>Search, listen and download your music.</p><p id="for">This app was made for Vito.</p></div>
+    <button id="welcome-button" class="btn btn-primary">Welcome</button>
+  </div>
+</dialog>
+</body>
+</html>

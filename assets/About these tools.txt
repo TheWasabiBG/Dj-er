@@ -1,0 +1,7 @@
+Djer uses these free programs. They are unchanged copies from their makers.
+
+yt-dlp    https://github.com/yt-dlp/yt-dlp         The Unlicense (the exe also contains GPLv3+ parts)
+FFmpeg    https://github.com/yt-dlp/FFmpeg-Builds  GPLv3, source code: https://github.com/FFmpeg/FFmpeg
+Deno      https://github.com/denoland/deno         MIT
+
+Djer itself: https://github.com/TheWasabiBG/Dj-er, MIT. Its letters are Geist and Geist Mono, SIL Open Font License 1.1.

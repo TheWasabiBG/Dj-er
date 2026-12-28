@@ -1,0 +1,5 @@
+*
+!assets
+!src
+!server
+server/target

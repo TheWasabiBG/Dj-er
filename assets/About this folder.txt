@@ -1,0 +1,2 @@
+Djer keeps its settings, history and tools in this folder.
+Keep it beside Djer.exe.
