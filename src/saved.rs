@@ -203,6 +203,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)] // Only the Windows app has these, and Linux reads the path another way.
     fn folders_keep_their_names() {
         let mut folder = Folder::read(r"D:\Songs");
         assert_eq!((folder.name.as_str(), folder.write().as_str()), ("Songs", r"D:\Songs"));
