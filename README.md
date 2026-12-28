@@ -4,8 +4,6 @@
 
 Search, listen and download music and videos. Djer is free and open source, for Windows and for [umbrelOS](https://umbrel.com).
 
-This app was made for Vito.
-
 <img src="assets/welcome.jpg" alt="Djer's welcome: a record rises out of an orange folder between confetti" width="520">
 
 ## What it does
