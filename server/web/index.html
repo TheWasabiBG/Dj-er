@@ -18,7 +18,10 @@
   <g id="i-gear"><path d="M2 5h6M12 5h2M2 11h2M8 11h6"/><circle cx="10" cy="5" r="2"/><circle cx="6" cy="11" r="2"/></g>
   <g id="i-folder"><path d="M2 12.500v-9h4l1.500 1.500H14v7.500z"/></g>
   <g id="i-play"><path d="M5.500 3.500v9l7-4.500z" fill="currentColor"/></g>
-  <g id="i-stop"><path d="M4.500 4.500h7v7h-7z" fill="currentColor"/></g>
+  <g id="i-pause"><path d="M5 4v8M11 4v8" stroke-width="2.500"/></g>
+  <g id="i-back"><path d="M7.500 4v8L2 8zM14 4v8L8.500 8z" fill="currentColor"/></g>
+  <g id="i-forward"><path d="M8.500 4v8L14 8zM2 4v8l5.500-4z" fill="currentColor"/></g>
+  <g id="i-dots"><path d="M3.500 8v.1M8 8v.1M12.500 8v.1" stroke-width="2.500"/></g>
   <g id="i-save"><path d="M8 2.500v7.500M5 7.500l3 3 3-3M3 13.500h10"/></g>
 </svg>
 
@@ -75,10 +78,29 @@
   <form id="folder-form" class="stack" autocomplete="off">
     <h2 id="folder-title">New folder</h2>
     <div class="field"><label for="folder-name">Name</label><input id="folder-name" maxlength="60">
-      <p class="hint">It is made in Files, Downloads, Djer.</p>
+      <p id="folder-hint" class="hint">It is made in Files, Downloads, Djer.</p>
       <p id="folder-error" class="field-error" role="alert" hidden></p></div>
-    <div class="actions"><button type="button" class="btn btn-ghost close">Cancel</button><button class="btn btn-primary">Make folder</button></div>
+    <div class="actions"><button type="button" class="btn btn-ghost close">Cancel</button><button id="folder-save" class="btn btn-primary">Make folder</button></div>
   </form>
+</dialog>
+
+<div id="folder-menu" role="menu" aria-label="Folder" popover></div>
+
+<dialog id="player" aria-labelledby="player-title">
+  <div class="row"><h2 class="grow">Listen</h2><button class="icon-btn close" aria-label="Close" title="Close"><svg><use href="#i-cross"/></svg></button></div>
+  <div class="picture"><img id="player-picture" alt=""></div>
+  <p id="player-title" class="name"></p>
+  <p id="player-error" class="field-error" role="alert" hidden></p>
+  <button id="player-again" class="btn" hidden>Try again</button>
+  <div>
+    <input id="line" type="range" min="0" max="1" step="1" value="0" aria-label="Place in the song">
+    <div class="times"><span id="player-now"></span><span id="player-end"></span></div>
+  </div>
+  <div class="buttons">
+    <button id="back" class="icon-btn" aria-label="Back 10 seconds" title="Back 10 seconds"><svg><use href="#i-back"/></svg></button>
+    <button id="play"><svg><use id="play-icon" href="#i-play"/></svg></button>
+    <button id="forward" class="icon-btn" aria-label="Forward 10 seconds" title="Forward 10 seconds"><svg><use href="#i-forward"/></svg></button>
+  </div>
 </dialog>
 
 <dialog id="welcome" aria-labelledby="welcome-title" data-theme="dark">

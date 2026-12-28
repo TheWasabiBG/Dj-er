@@ -2,7 +2,7 @@
 [Setup]
 AppId={{6B0B6E0B-6C0C-4D3E-9C55-4B1D0E7A9D31}
 AppName=Djer
-AppVersion=1.0.0
+AppVersion=1.1.0
 AppPublisher=TheWasabiBG
 ; For this user only, so Windows doesn't ask for an administrator.
 PrivilegesRequired=lowest

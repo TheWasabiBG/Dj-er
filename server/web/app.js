@@ -3,6 +3,8 @@ const $ = (id) => document.getElementById(id);
 const root = document.documentElement;
 let state = null;
 let folder = localStorage.getItem('folder') || '';
+/** Something that went wrong with a folder, until it is closed. */
+let warning = '';
 
 /** Makes an element. Text always goes in as text, because titles come from strangers. */
 function el(tag, attributes = {}, ...children) {
@@ -62,6 +64,7 @@ function show() {
   $('version').textContent = `Version ${state.version}`;
 
   if (setup?.error) notice('error', `Djer couldn’t finish setting up. ${setup.error}`, el('button', { class: 'btn btn-sm', onclick: () => send('prepare') }, 'Try again'));
+  else if (warning) notice('error', warning, el('button', { class: 'btn btn-sm', onclick: () => { warning = ''; show(); } }, 'OK'));
   else if (setup) notice('', setup.step);
   else notice('', '');
 
@@ -69,8 +72,17 @@ function show() {
   redraw($('folders'), [folders, folder], () => folders.map((name) => {
     const chosen = name === folder;
     const choose = () => { folder = name; localStorage.setItem('folder', name); show(); };
-    return el('button', { class: 'folder', role: 'radio', 'aria-checked': String(chosen), 'data-key': `folder ${name}`, title: name || 'Djer', onclick: choose },
-      icon('folder'), el('span', { class: 'cut' }, name || 'Djer'));
+    const menu = (event) => {
+      event.preventDefault();
+      const box = event.currentTarget.getBoundingClientRect();
+      // The keyboard and the dots have no place of their own.
+      const mouse = event.type === 'contextmenu' && event.clientX > 0;
+      folderMenu(name, mouse ? event.clientX : box.left, mouse ? event.clientY : box.bottom);
+    };
+    return el('div', { class: 'folder-line' },
+      el('button', { class: 'folder', role: 'radio', 'aria-checked': String(chosen), 'data-key': `folder ${name}`, title: name || 'Djer', onclick: choose, oncontextmenu: menu },
+        icon('folder'), el('span', { class: 'cut' }, name || 'Djer')),
+      chosen && name ? el('button', { class: 'icon-btn', 'aria-label': `Menu of ${name}`, title: 'Menu', 'data-key': `menu ${name}`, onclick: menu }, icon('dots')) : null);
   }));
 
   const list = $('list');
@@ -79,14 +91,13 @@ function show() {
     const node = known.get(String(group.id)) || el('section', { 'data-group': group.id });
     known.delete(String(group.id));
     if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
-    redraw(node, [group, heard?.id, heard?.started], () => groupRows(group));
+    redraw(node, group, () => groupRows(group));
   });
   known.forEach((node) => node.remove());
 
   const count = groups.flatMap((group) => group.videos).filter((video) => video.selected).length;
   $('download').disabled = count === 0;
   $('chosen').textContent = count === 0 ? 'No videos selected' : `${count} ${count === 1 ? 'video' : 'videos'} to ${folder || 'Djer'}`;
-  if (heard && !groups.some((group) => group.videos.some((video) => video.id === heard.id))) stop();
 }
 
 /** Draws a part again only when what it shows has changed, and keeps the keyboard's place in it. */
@@ -133,9 +144,7 @@ function videoRow(video) {
     tick = el('input', { type: 'checkbox', 'data-key': `video ${video.id}`, 'aria-label': `Select ${video.title}`, onchange: () => send('select', `${video.id}\n${!video.selected}`) });
     tick.checked = video.selected;
   }
-  const on = heard?.id === video.id;
-  const listen = el('button', { class: `listen${on && !heard.started ? ' loading' : ''}`, 'aria-pressed': String(on), 'data-key': `listen ${video.id}`,
-    'aria-label': on ? `Stop ${video.title}` : `Listen to ${video.title}`, title: on ? 'Stop' : 'Listen', onclick: () => (on ? stop() : listenTo(video.id)) }, icon(on ? 'stop' : 'play'));
+  const listen = el('button', { class: 'listen', 'data-key': `listen ${video.id}`, 'aria-label': `Listen to ${video.title}`, title: 'Listen', onclick: () => listenTo(video) }, icon('play'));
   const lines = {
     ready: () => (video.saved ? el('p', { class: 'state again' }, icon('alert'), el('span', { class: 'cut', title: video.saved }, video.saved)) : null),
     queued: () => el('p', { class: 'hint' }, `Waiting, ${video.format}`),
@@ -155,33 +164,104 @@ function removeButton(id, title) {
   return el('button', { class: 'icon-btn', 'aria-label': `Remove ${title}`, title: 'Remove', 'data-key': `remove ${id}`, onclick: () => send('remove', id) }, icon('cross'));
 }
 
-/* Listening. Only one video plays at a time. */
+/* The player. Closing it stops the sound. */
+const sound = new Audio();
+const line = $('line');
 let heard = null;
-function listenTo(id) {
-  stop();
-  const sound = new Audio(`api/listen/${id}`);
-  const mine = { id, sound, started: false };
-  heard = mine;
-  sound.onplaying = () => { mine.started = true; show(); };
-  sound.onended = () => heard === mine && stop();
-  const failed = () => {
-    if (heard !== mine) return;
-    stop();
-    $('input-error').textContent = 'This video can’t be played now. Wait a while, then try again.';
-    $('input-error').hidden = false;
-  };
-  sound.onerror = failed;
-  sound.play().catch(failed);
-  show();
+let held = false;
+async function listenTo(video) {
+  const mine = heard = { id: video.id, ready: false };
+  $('player-title').textContent = video.title;
+  $('player-picture').hidden = !video.thumbnail;
+  $('player-picture').src = video.thumbnail || 'icon.svg';
+  $('player-end').textContent = video.duration;
+  $('player-error').hidden = true;
+  $('player-again').hidden = true;
+  $('player-again').onclick = () => listenTo(video);
+  line.value = 0;
+  if (!$('player').open) $('player').showModal();
+  drawPlayer();
+  let error = 'Djer doesn’t answer. Check that it is running on your Umbrel.';
+  try {
+    error = (await (await fetch(`api/sound/${video.id}`)).json()).error;
+  } catch { /* Shown below. */ }
+  if (heard !== mine) return;
+  if (error) return playerFailed(error);
+  sound.src = `api/listen/${video.id}`;
+  // Some phones only start a sound right after a touch, so Play then waits for one.
+  sound.play().catch(() => drawPlayer());
 }
-function stop() {
+function playerFailed(text) {
+  $('player-error').textContent = text;
+  $('player-error').hidden = false;
+  $('player-again').hidden = false;
+  drawPlayer();
+}
+function drawPlayer() {
+  const ready = heard?.ready || false;
+  const failed = !$('player-error').hidden;
+  const shown = ready && (sound.paused ? 'Play' : 'Pause');
+  for (const id of ['line', 'back', 'forward', 'play']) $(id).disabled = !ready;
+  $('play').classList.toggle('loading', !ready && !failed);
+  $('play').setAttribute('aria-label', shown || (failed ? 'Play' : 'Loading'));
+  $('play').title = shown || '';
+  $('play-icon').setAttribute('href', shown === 'Pause' ? '#i-pause' : '#i-play');
+  if (!held) line.value = ready ? sound.currentTime : 0;
+  line.style.setProperty('--done', `${ready ? (line.value / line.max) * 100 : 0}%`);
+  line.setAttribute('aria-valuetext', clock(line.value));
+  $('player-now').textContent = ready ? clock(line.value) : failed ? '' : 'Loading';
+}
+function clock(time) {
+  const seconds = Math.floor(time);
+  const [h, m, s] = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, String(seconds % 60).padStart(2, '0')];
+  return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
+}
+function skip(seconds) {
+  sound.currentTime = Math.min(Math.max(sound.currentTime + seconds, 0), sound.duration);
+  drawPlayer();
+}
+sound.addEventListener('loadedmetadata', () => {
   if (!heard) return;
-  const { sound } = heard;
+  heard.ready = true;
+  line.max = sound.duration;
+  $('player-end').textContent = clock(sound.duration);
+  drawPlayer();
+});
+sound.addEventListener('error', () => { if (heard && sound.hasAttribute('src')) { heard.ready = false; playerFailed('This sound can’t be played. Try again, or choose another video.'); } });
+for (const event of ['timeupdate', 'play', 'pause', 'ended', 'seeked']) sound.addEventListener(event, drawPlayer);
+line.addEventListener('input', () => { held = true; drawPlayer(); });
+line.addEventListener('change', () => { held = false; sound.currentTime = line.value; });
+$('play').addEventListener('click', () => (sound.paused ? sound.play().catch(() => {}) : sound.pause()));
+$('back').addEventListener('click', () => skip(-10));
+$('forward').addEventListener('click', () => skip(10));
+$('player').addEventListener('close', () => {
   heard = null;
+  held = false;
   sound.pause();
-  // Closes the connection, so that the server stops fetching.
   sound.removeAttribute('src');
   sound.load();
+});
+
+/* A folder's menu: with a right click, the menu key, or the dots on the chosen folder. */
+function folderMenu(name, x, y) {
+  const menu = $('folder-menu');
+  const item = (text, kind, onclick) => el('button', { class: `btn btn-ghost btn-sm ${kind}`, role: 'menuitem', onclick: () => { menu.hidePopover(); onclick(); } }, text);
+  menu.replaceChildren(item('New folder', '', () => askName('')),
+    ...(name ? [item('Rename', '', () => askName(name)), item('Delete', 'btn-danger', () => deleteFolder(name))] : []));
+  menu.showPopover();
+  menu.style.left = `${Math.min(x, innerWidth - menu.offsetWidth - 8)}px`;
+  menu.style.top = `${Math.min(y, innerHeight - menu.offsetHeight - 8)}px`;
+  menu.firstChild.focus();
+}
+$('folder-menu').addEventListener('keydown', (event) => {
+  const next = { ArrowDown: 'nextSibling', ArrowUp: 'previousSibling' }[event.key];
+  if (!next) return;
+  event.preventDefault();
+  document.activeElement[next]?.focus();
+});
+async function deleteFolder(name) {
+  const reply = await send('delete-folder', name);
+  warning = reply.ok ? '' : `“${name}” isn’t empty, so it wasn’t deleted. Move its songs first, in Files on your Umbrel.`;
   show();
 }
 
@@ -202,13 +282,15 @@ async function add(text) {
   typed();
 }
 $('input').addEventListener('input', () => { typed(); $('input-error').hidden = true; $('input').removeAttribute('aria-invalid'); });
-$('input').addEventListener('paste', () => setTimeout(() => hasLink($('input').value) && add($('input').value)));
 $('add').addEventListener('submit', (event) => { event.preventDefault(); if ($('input').value.trim()) add($('input').value); });
 document.addEventListener('dragover', (event) => event.preventDefault());
 document.addEventListener('drop', (event) => {
   event.preventDefault();
   const text = event.dataTransfer.getData('text/uri-list') || event.dataTransfer.getData('text');
-  if (text) add(text);
+  if (!text) return;
+  $('input').value = text.trim();
+  $('input').dispatchEvent(new Event('input'));
+  $('input').focus();
 });
 $('format').value = localStorage.getItem('format') || 'MP4';
 $('format').addEventListener('change', () => localStorage.setItem('format', $('format').value));
@@ -262,25 +344,41 @@ $('clear-history').addEventListener('click', async (event) => {
   await showHistory();
 });
 
-$('new-folder').addEventListener('click', () => { $('folder-name').value = ''; $('folder-error').hidden = true; $('folder').showModal(); });
+let renamed = '';
+/** Asks for a new folder's name, or for another name for this one. */
+function askName(name) {
+  renamed = name;
+  $('folder-title').textContent = name ? 'Rename folder' : 'New folder';
+  $('folder-save').textContent = name ? 'Rename' : 'Make folder';
+  $('folder-hint').hidden = Boolean(name);
+  $('folder-name').value = name;
+  $('folder-error').hidden = true;
+  $('folder').showModal();
+  $('folder-name').select();
+}
+$('new-folder').addEventListener('click', () => askName(''));
 $('folder-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const name = $('folder-name').value.trim();
-  const reply = await send('folder', name);
+  if (renamed && renamed === name) { $('folder').close(); return; }
+  const reply = await (renamed ? send('rename-folder', `${renamed}\n${name}`) : send('folder', name));
   if (reply.ok) {
     folder = name;
     localStorage.setItem('folder', name);
     show();
     $('folder').close();
   } else {
-    $('folder-error').textContent = reply.status === 400 ? 'Choose another name, without / \\ : * ? " < > | and without a dot at its start or end.' : 'The folder wasn’t made. Check that your Umbrel has free space.';
+    $('folder-error').textContent = {
+      400: 'Choose another name, without / \\ : * ? " < > | and without a dot at its start or end.',
+      409: 'There is already a folder with this name. Choose another name.',
+      423: 'Djer is still saving to this folder. Wait until it is done, then try again.',
+    }[reply.status] || 'That didn’t work. Check that your Umbrel has free space.';
     $('folder-error').hidden = false;
   }
 });
 
 /* The welcome. */
 function welcome() {
-  stop();
   $('settings').close();
   $('scene').className = '';
   $('welcome-title').textContent = 'Djer';

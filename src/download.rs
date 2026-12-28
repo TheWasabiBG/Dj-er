@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+#[cfg(windows)]
+use std::time::Duration;
 
 const PROGRESS: &str = "download:PROG\t%(progress._percent_str)s";
 const FINISHED: &str = "after_move:FILE\t%(filepath)s";
@@ -95,6 +97,33 @@ pub struct Group {
     pub videos: Vec<Video>,
 }
 
+/// The player of the Windows app. Its times are in seconds.
+#[derive(Clone, Default, Debug)]
+pub struct Player {
+    pub id: u64,
+    /// Tells this player from an earlier one for the same video.
+    run: u64,
+    pub loaded: bool,
+    /// How much of the sound is here, until it is loaded.
+    pub percent: f32,
+    /// 0 when it is not known.
+    pub length: f32,
+    pub at: f32,
+    pub paused: bool,
+    ended: bool,
+    /// Where the user wants to go.
+    seek: Option<f32>,
+    pub error: Option<String>,
+}
+
+/// A video's sound as a file in Djer's temporary folder.
+#[derive(Clone)]
+pub struct Sound {
+    id: u64,
+    pub length: f32,
+    pub file: PathBuf,
+}
+
 /// None when the tools are ready, otherwise the current step or the error.
 pub type Setup = Option<Result<&'static str, String>>;
 
@@ -109,11 +138,23 @@ pub struct State {
     open: Option<PathBuf>,
     /// Finished downloads, oldest first.
     pub history: Vec<Entry>,
-    /// The video being listened to, and whether its sound has started.
-    pub listening: Option<(u64, bool)>,
+    /// What the player of the Windows app plays.
+    pub listening: Option<Player>,
+    /// The last sounds that were listened to, oldest first.
+    sounds: Vec<Sound>,
     closing: bool,
     /// Running programs as (video or group id, process id). Id 0 is the setup.
     processes: Vec<(u64, u32)>,
+}
+
+#[cfg(windows)]
+impl Player {
+    fn go_to(&mut self, to: f32) {
+        let end = if self.length > 0.0 { self.length } else { f32::MAX };
+        self.at = to.clamp(0.0, end);
+        self.seek = Some(self.at);
+        self.ended = false;
+    }
 }
 
 impl State {
@@ -257,7 +298,7 @@ impl Queue {
         if let Some(group) = state.group(id) {
             ids.extend(group.videos.iter().map(|video| video.id));
         }
-        if state.listening.is_some_and(|(id, _)| ids.contains(&id)) {
+        if state.listening.as_ref().is_some_and(|player| ids.contains(&player.id)) {
             state.listening = None;
             ids.push(LISTENING);
         }
@@ -273,6 +314,13 @@ impl Queue {
         let mut state = self.lock();
         state.closing = true;
         state.processes.iter().for_each(|(_, pid)| kill_tree(*pid));
+        // Windows needs a moment to let go of the file that was playing.
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(sounds_dir()).is_ok() || !sounds_dir().exists() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// Queues the selected videos with these options and this folder. Up to `at_once` of them run together.
@@ -390,79 +438,162 @@ impl Queue {
         (tempo.unwrap_or_default(), analyse::key(&sound).unwrap_or_default())
     }
 
-    /// Plays a video's sound, or stops it if it is playing. Only one plays at a time.
+    /// Fetches a video's sound, unless it is still here from the last time.
+    pub fn sound(&self, id: u64, mut on_progress: impl FnMut(f32)) -> Result<Sound, String> {
+        let mut state = self.lock();
+        if let Some(sound) = state.sounds.iter().find(|sound| sound.id == id && sound.file.is_file()) {
+            return Ok(sound.clone());
+        }
+        let url = state.video(id).map(|video| video.url.clone()).ok_or("The video was removed")?;
+        state.next_id += 1;
+        let name = format!("{}.%(ext)s", state.next_id);
+        drop(state);
+        tools::prepare(self)?;
+        let mut command = tools::yt_dlp();
+        // Every browser plays M4A and MP3.
+        command
+            .args(["--newline", "--no-playlist", "--progress", "--progress-template", PROGRESS, "--print", "after_move:SOUND\t%(duration|0)s\t%(filepath)s"])
+            .args(["-f", "ba[ext=m4a]/ba[ext=mp3]/ba/b", "-o"])
+            .arg(sounds_dir().join(name))
+            .args(["--", &url]);
+        let mut sound = None;
+        self.run(LISTENING, &mut command, |line| {
+            if let Some((length, file)) = line.strip_prefix("SOUND\t").and_then(|line| line.split_once('\t')) {
+                sound = Some(Sound { id, length: length.parse().unwrap_or_default(), file: file.into() });
+            }
+            if let Some(percent) = parse_progress(line) {
+                on_progress(percent);
+            }
+        })?;
+        let sound = sound.ok_or("There is no sound")?;
+        let mut state = self.lock();
+        state.sounds.push(sound.clone());
+        if state.sounds.len() > 3 {
+            let _ = std::fs::remove_file(state.sounds.remove(0).file);
+        }
+        Ok(sound)
+    }
+
+    /// Opens the player for a video. Only one plays at a time.
     #[cfg(windows)]
     pub fn listen(&self, id: u64) {
+        self.stop_listening();
         let mut state = self.lock();
-        let before = state.listening.take();
-        state.processes.iter().filter(|(owner, _)| *owner == LISTENING).for_each(|(_, pid)| kill_tree(*pid));
-        let Some(url) = state.video(id).map(|video| video.url.clone()) else { return };
-        if before.is_some_and(|(before, _)| before == id) {
-            return;
-        }
-        state.listening = Some((id, false));
+        state.next_id += 1;
+        let run = state.next_id;
+        state.listening = Some(Player { id, run, ..Default::default() });
         drop(state);
         let queue = self.clone();
         thread::spawn(move || {
-            let _ = queue.play(id, &url);
-            let mut state = queue.lock();
-            if state.listening.is_some_and(|(now, _)| now == id) {
-                state.listening = None;
+            if let Err(error) = queue.play(id, run) {
+                queue.player(run, |player| player.error = Some(error));
             }
-            drop(state);
             (queue.changed)();
         });
     }
 
-    /// yt-dlp fetches the sound, ffmpeg unpacks it, and Windows plays it, all while it is still coming in.
     #[cfg(windows)]
-    fn play(&self, id: u64, url: &str) -> std::io::Result<()> {
-        let mut fetch = quiet(&mut tools::yt_dlp())
-            .args(["--quiet", "--no-playlist", "-f", "ba[ext=webm]/ba/b", "-o", "-", "--", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let unpack = quiet(&mut tools::ffmpeg())
-            .args(["-i", "pipe:0", "-vn", "-ac", "2", "-ar", &crate::audio::RATE.to_string(), "-f", "s16le", "pipe:1"])
-            .stdin(fetch.stdout.take().unwrap())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        let mut unpack = unpack.inspect_err(|_| kill_tree(fetch.id()))?;
-        let pids = [fetch.id(), unpack.id()];
-        let wanted = |state: &State| !state.closing && state.listening.is_some_and(|(now, _)| now == id);
-        {
-            let mut state = self.lock();
-            state.processes.extend(pids.map(|pid| (LISTENING, pid)));
-            if !wanted(&state) {
-                pids.into_iter().for_each(kill_tree);
-            }
+    pub fn stop_listening(&self) {
+        let mut state = self.lock();
+        state.listening = None;
+        state.processes.iter().filter(|(owner, _)| *owner == LISTENING).for_each(|(_, pid)| kill_tree(*pid));
+    }
+
+    #[cfg(windows)]
+    pub fn pause_or_play(&self) {
+        let mut state = self.lock();
+        let Some(player) = &mut state.listening else { return };
+        player.paused = !player.paused;
+        if player.ended && !player.paused {
+            player.go_to(0.0);
         }
-        let mut sound = BufReader::new(unpack.stdout.take().unwrap());
-        let mut bytes = Vec::new();
-        crate::audio::play(|block| {
-            bytes.resize(block.len() * 2, 0);
-            if sound.read_exact(&mut bytes).is_err() {
-                return false;
-            }
-            for (sample, bytes) in block.iter_mut().zip(bytes.chunks_exact(2)) {
-                *sample = i16::from_le_bytes([bytes[0], bytes[1]]);
-            }
-            let mut state = self.lock();
-            if !wanted(&state) {
-                return false;
-            }
-            if state.listening == Some((id, false)) {
-                state.listening = Some((id, true));
-                (self.changed)();
-            }
-            true
+    }
+
+    #[cfg(windows)]
+    pub fn seek(&self, to: f32) {
+        if let Some(player) = &mut self.lock().listening {
+            player.go_to(to);
+        }
+    }
+
+    /// Changes this player, unless it was closed.
+    #[cfg(windows)]
+    fn player<T>(&self, run: u64, change: impl FnOnce(&mut Player) -> T) -> Option<T> {
+        let mut state = self.lock();
+        if state.closing {
+            return None;
+        }
+        state.listening.as_mut().filter(|player| player.run == run).map(change)
+    }
+
+    /// Fetches the sound, then plays it from wherever the user goes, until the player is closed.
+    #[cfg(windows)]
+    fn play(&self, id: u64, run: u64) -> Result<(), String> {
+        let sound = self.sound(id, |percent| {
+            self.player(run, |player| player.percent = percent);
+            (self.changed)();
+        })?;
+        self.player(run, |player| {
+            player.loaded = true;
+            player.length = sound.length;
+            player.seek.get_or_insert(0.0);
         });
-        pids.into_iter().for_each(kill_tree);
-        fetch.wait()?;
-        unpack.wait()?;
-        self.lock().processes.retain(|(_, pid)| !pids.contains(pid));
+        (self.changed)();
+        while let Some(seek) = self.player(run, |player| player.seek.take()) {
+            let Some(from) = seek else {
+                thread::sleep(Duration::from_millis(30)); // At the end, until the user goes back.
+                continue;
+            };
+            let mut child = quiet(&mut tools::ffmpeg())
+                .args(["-ss", &from.to_string(), "-i"])
+                .arg(&sound.file)
+                .args(["-vn", "-ac", "2", "-ar", &crate::audio::RATE.to_string(), "-f", "s16le", "pipe:1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|error| error.to_string())?;
+            let pid = child.id();
+            self.lock().processes.push((LISTENING, pid));
+            let mut pipe = BufReader::new(child.stdout.take().unwrap());
+            let mut bytes = Vec::new();
+            let (mut played, mut ended) = (0, false);
+            crate::audio::play(|block| {
+                match self.player(run, |player| player.seek.is_none().then_some(player.paused)).flatten() {
+                    None => return false,
+                    Some(true) => {
+                        block.fill(0);
+                        return true;
+                    }
+                    Some(false) => {}
+                }
+                bytes.resize(block.len() * 2, 0);
+                ended = pipe.read_exact(&mut bytes).is_err();
+                if ended {
+                    return false;
+                }
+                for (sample, bytes) in block.iter_mut().zip(bytes.chunks_exact(2)) {
+                    *sample = i16::from_le_bytes([bytes[0], bytes[1]]);
+                }
+                played += block.len() / 2;
+                let at = from + played as f32 / crate::audio::RATE as f32;
+                self.player(run, |player| if player.seek.is_none() { player.at = at });
+                true
+            });
+            let _ = child.kill();
+            let _ = child.wait();
+            self.lock().processes.retain(|(_, other)| *other != pid);
+            let still_here = self.player(run, |player| {
+                if player.seek.is_none() {
+                    (player.ended, player.paused) = (true, true);
+                }
+                player.seek.is_none()
+            });
+            if still_here == Some(true) && !ended {
+                return Err("NO SOUND DEVICE".into());
+            }
+            (self.changed)();
+        }
         Ok(())
     }
 
@@ -482,7 +613,7 @@ impl Queue {
         {
             let mut state = self.lock();
             // The owner may have been removed, or the window closed, while the program was starting.
-            let exists = owner == 0 || state.group(owner).is_some() || state.video(owner).is_some();
+            let exists = owner == 0 || owner == LISTENING || state.group(owner).is_some() || state.video(owner).is_some();
             if state.closing || !exists {
                 kill_tree(pid);
             }
@@ -513,6 +644,10 @@ impl Queue {
     }
 }
 
+fn sounds_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("djer-sounds-{}", std::process::id()))
+}
+
 fn format_args(options: Options) -> Vec<String> {
     let mut args = match options.format {
         Format::Mp4 => vec!["-t", "mp4"],
@@ -536,6 +671,7 @@ fn format_args(options: Options) -> Vec<String> {
 pub fn plain_error(error: &str) -> String {
     let known = [
         ("confirm your age", "This video is age-restricted, so Djer can't download it."),
+        ("NO SOUND DEVICE", "Windows found nothing to play sound on. Connect speakers or headphones, then try again."),
         ("not a bot", "YouTube has paused downloads from your connection. Wait an hour, then try again."),
         ("Private video", "This video is private. Ask its owner for access, or choose another."),
         ("video is unavailable", "This video isn't available. Check the link in your browser."),
@@ -631,7 +767,9 @@ pub fn quiet(command: &mut Command) -> &mut Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
+    #[cfg(unix)]
+    use std::time::Duration;
 
     const ZOO: &str = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
 
@@ -785,10 +923,29 @@ mod tests {
         wait_until("lookup", 300, || looked_up(&queue));
         let id = queue.lock().groups[0].videos[0].id;
         queue.listen(id);
-        wait_until("sound", 60, || queue.lock().listening == Some((id, true)));
+        let at = |from: f32, to: f32| queue.lock().listening.as_ref().is_some_and(|player| (from..to).contains(&player.at));
+        wait_until("sound", 60, || at(0.3, 5.0));
+        queue.seek(12.0);
+        wait_until("skipping", 5, || at(12.3, 15.0));
+        queue.pause_or_play();
+        thread::sleep(Duration::from_millis(100));
+        let paused = queue.lock().listening.clone().unwrap().at;
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(queue.lock().listening.clone().unwrap().at, paused);
+        queue.pause_or_play();
+        let length = queue.lock().listening.clone().unwrap().length;
+        queue.seek(length - 0.5);
+        wait_until("the end", 5, || queue.lock().listening.as_ref().is_some_and(|player| player.ended && player.paused));
+        queue.pause_or_play();
+        wait_until("playing again", 5, || at(0.3, 5.0));
+        queue.stop_listening();
+        assert!(queue.lock().listening.is_none());
+        wait_until("stopping", 5, || queue.lock().processes.is_empty());
+        // It is still here, so it needs no internet the second time.
         queue.listen(id);
-        assert_eq!(queue.lock().listening, None);
-        wait_until("the end", 10, || queue.lock().processes.is_empty());
+        wait_until("sound again", 1, || at(0.1, 5.0));
+        queue.close();
+        assert!(!sounds_dir().exists());
     }
 
     #[test]

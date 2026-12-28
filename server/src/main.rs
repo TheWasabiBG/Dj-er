@@ -11,13 +11,12 @@ mod download;
 mod saved;
 mod tools;
 
-use download::{Format, Options, Queue, Status, kill_tree, plain_error, quiet};
+use download::{Format, Options, Queue, Status, plain_error};
 use saved::Settings;
 use serde_json::{Value, json};
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -46,8 +45,9 @@ fn main() {
 impl App {
     fn answer(&self, mut request: Request) {
         let path = request.url().split('?').next().unwrap_or_default().to_owned();
+        let range = request.headers().iter().find(|header| header.field.equiv("Range")).map(|header| header.value.to_string());
         let reply = match request.method() {
-            Method::Get => self.get(&path),
+            Method::Get => self.get(&path, range.as_deref()),
             // Another site can't send this header, so it can't use the visitor's login to change something.
             Method::Post if request.headers().iter().any(|header| header.field.equiv("X-Djer")) => {
                 let mut body = String::new();
@@ -66,7 +66,7 @@ impl App {
         let _ = request.respond(reply);
     }
 
-    fn get(&self, path: &str) -> Reply {
+    fn get(&self, path: &str, range: Option<&str>) -> Reply {
         match path {
             "/" => file("text/html; charset=utf-8", include_bytes!("../web/index.html")),
             "/app.css" => file("text/css; charset=utf-8", include_bytes!("../web/app.css")),
@@ -82,7 +82,9 @@ impl App {
             _ => {
                 let numbered = |start| path.strip_prefix(start).and_then(|number: &str| number.parse::<u64>().ok());
                 if let Some(id) = numbered("/api/listen/") {
-                    self.listen(id)
+                    self.listen(id, range)
+                } else if let Some(id) = numbered("/api/sound/") {
+                    self.sound(id)
                 } else if let Some(index) = numbered("/api/file/") {
                     self.file(index as usize)
                 } else {
@@ -117,6 +119,8 @@ impl App {
                     return empty(500);
                 }
             }
+            "/api/rename-folder" => return empty(self.rename_folder(first, rest.trim())),
+            "/api/delete-folder" => return empty(self.delete_folder(body)),
             "/api/settings" => {
                 let settings = Settings::read(body);
                 let saved = settings.save();
@@ -183,16 +187,72 @@ impl App {
         }).collect()
     }
 
-    /// The video's sound as MP3, while it is still coming in.
-    fn listen(&self, id: u64) -> Reply {
-        let Some(url) = self.queue.lock().video(id).map(|video| video.url.clone()) else { return empty(404) };
-        if tools::prepare(&self.queue).is_err() {
+    /// Fetches a video's sound, so that `listen` can play it.
+    fn sound(&self, id: u64) -> Reply {
+        let error = self.queue.sound(id, |_| {}).err();
+        json_reply(&json!({ "error": error.as_deref().map(plain_error) }))
+    }
+
+    /// Any part of the sound, because the browser asks for the part that the visitor skips to.
+    fn listen(&self, id: u64, range: Option<&str>) -> Reply {
+        let Ok(sound) = self.queue.sound(id, |_| {}) else { return empty(404) };
+        let Ok(mut file) = File::open(&sound.file) else { return empty(404) };
+        let size = file.metadata().map_or(0, |file| file.len());
+        let kind = match sound.file.extension().and_then(|end| end.to_str()) {
+            Some("m4a" | "mp4") => "audio/mp4",
+            Some("webm") => "audio/webm",
+            _ => "audio/mpeg",
+        };
+        let (status, first, length) = match range.map(|range| part(range, size)) {
+            None => (200, 0, size),
+            Some(Some((first, length))) => (206, first, length),
+            Some(None) => return empty(416).with_header(header("Content-Range", &format!("bytes */{size}"))),
+        };
+        if file.seek(SeekFrom::Start(first)).is_err() {
             return empty(500);
         }
-        match Sound::start(&url) {
-            Ok(sound) => Response::new(StatusCode(200), vec![header("Content-Type", "audio/mpeg"), header("Cache-Control", "no-store")], Box::new(sound), None, None),
-            Err(_) => empty(500),
+        let mut headers = vec![header("Content-Type", kind), header("Accept-Ranges", "bytes"), header("Cache-Control", "no-store")];
+        if status == 206 {
+            headers.push(header("Content-Range", &format!("bytes {first}-{}/{size}", first + length - 1)));
         }
+        Response::new(StatusCode(status), headers, file.take(length), Some(length as usize), None).with_chunked_threshold(usize::MAX).boxed()
+    }
+
+    /// Gives a folder another name, also in the list and in the history.
+    fn rename_folder(&self, old: &str, new: &str) -> u16 {
+        if old.is_empty() || !folders().iter().any(|folder| folder == old) || !good_name(new) {
+            return 400;
+        }
+        let (from, to) = (tools::downloads_dir().join(old), tools::downloads_dir().join(new));
+        let mut state = self.queue.lock();
+        if to.exists() {
+            return 409;
+        }
+        if state.groups.iter().flat_map(|group| &group.videos).any(|video| video.folder == from && matches!(video.status, Status::Queued | Status::Running(_))) {
+            return 423;
+        }
+        if fs::rename(&from, &to).is_err() {
+            return 500;
+        }
+        for video in state.groups.iter_mut().flat_map(|group| &mut group.videos).filter(|video| video.folder == from) {
+            video.folder = to.clone();
+        }
+        for entry in &mut state.history {
+            if let Ok(rest) = entry.file.strip_prefix(&from) {
+                entry.file = to.join(rest);
+            }
+        }
+        // The songs have moved either way, so a history that can't be written is no reason to say that it failed.
+        saved::save_history(&state.history);
+        204
+    }
+
+    /// Only an empty one, so no song is ever lost this way.
+    fn delete_folder(&self, name: &str) -> u16 {
+        if name.is_empty() || !folders().iter().any(|folder| folder == name) {
+            return 400;
+        }
+        if fs::remove_dir(tools::downloads_dir().join(name)).is_ok() { 204 } else { 409 }
     }
 
     /// Sends a finished download to the visitor's own computer.
@@ -210,48 +270,16 @@ impl App {
     }
 }
 
-/// yt-dlp fetches the sound and ffmpeg makes MP3 of it, because every browser can play that.
-struct Sound {
-    fetch: Child,
-    convert: Child,
-    out: ChildStdout,
-}
-
-impl Sound {
-    fn start(url: &str) -> std::io::Result<Self> {
-        let mut fetch = quiet(&mut tools::yt_dlp())
-            .args(["--quiet", "--no-playlist", "-f", "ba[ext=webm]/ba/b", "-o", "-", "--", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let convert = quiet(&mut tools::ffmpeg())
-            .args(["-i", "pipe:0", "-vn", "-b:a", "160k", "-f", "mp3", "pipe:1"])
-            .stdin(fetch.stdout.take().unwrap())
-            .stdout(Stdio::piped())
-            .spawn();
-        let mut convert = convert.inspect_err(|_| {
-            kill_tree(fetch.id());
-            let _ = fetch.wait();
-        })?;
-        let out = convert.stdout.take().unwrap();
-        Ok(Self { fetch, convert, out })
-    }
-}
-
-impl Read for Sound {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.out.read(buffer)
-    }
-}
-
-/// Also when the visitor stops listening, because the browser then closes the connection.
-impl Drop for Sound {
-    fn drop(&mut self) {
-        for program in [&mut self.fetch, &mut self.convert] {
-            kill_tree(program.id());
-            let _ = program.wait();
-        }
-    }
+/// The part of a file that "bytes=10-19", "bytes=10-" or "bytes=-10" asks for, as its first byte and its length.
+fn part(range: &str, size: u64) -> Option<(u64, u64)> {
+    let (first, last) = range.strip_prefix("bytes=")?.split_once('-')?;
+    let (first, last) = match (first.parse::<u64>(), last.parse::<u64>()) {
+        (Ok(first), Ok(last)) => (first, last.min(size.checked_sub(1)?)),
+        (Ok(first), Err(_)) if last.is_empty() => (first, size.checked_sub(1)?),
+        (Err(_), Ok(count)) if first.is_empty() => (size.saturating_sub(count), size.checked_sub(1)?),
+        _ => return None,
+    };
+    (first <= last).then(|| (first, last - first + 1))
 }
 
 /// The downloads folder itself as "", then the folders in it.
@@ -310,6 +338,18 @@ mod tests {
     fn a_folder_name_stays_in_the_downloads() {
         assert!(["Songs", "Песни", "For the car 2"].into_iter().all(good_name));
         assert!(!["", "..", ".hidden", "a/b", "a\\b", "C:", "a.", "a\nb"].into_iter().any(good_name));
+    }
+
+    #[test]
+    fn a_browser_gets_the_part_it_asks_for() {
+        assert_eq!(part("bytes=0-", 100), Some((0, 100)));
+        assert_eq!(part("bytes=10-19", 100), Some((10, 10)));
+        assert_eq!(part("bytes=90-500", 100), Some((90, 10)));
+        assert_eq!(part("bytes=-10", 100), Some((90, 10)));
+        for wrong in ["bytes=100-", "bytes=20-10", "bytes=-", "bytes=-0", "bytes=a-b", "10-19"] {
+            assert_eq!(part(wrong, 100), None, "{wrong}");
+        }
+        assert_eq!(part("bytes=0-", 0), None);
     }
 
     #[test]

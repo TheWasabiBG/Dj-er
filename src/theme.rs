@@ -272,8 +272,26 @@ pub fn paint_play(ui: &Ui, centre: egui::Pos2, colour: Color32) {
     ui.painter().add(egui::Shape::convex_polygon(points.into(), colour, Stroke::NONE));
 }
 
-pub fn paint_stop(ui: &Ui, centre: egui::Pos2, colour: Color32) {
-    ui.painter().rect_filled(Rect::from_center_size(centre, vec2(9.0, 9.0)), 1.5, colour);
+pub fn paint_pause(ui: &Ui, centre: egui::Pos2, colour: Color32) {
+    for x in [-3.5, 3.5] {
+        ui.painter().rect_filled(Rect::from_center_size(centre + vec2(x, 0.0), vec2(3.5, 12.0)), 1.0, colour);
+    }
+}
+
+/// Two triangles that point the way it skips.
+pub fn paint_forward(ui: &Ui, centre: egui::Pos2, colour: Color32) {
+    skip(ui, centre, colour, 1.0);
+}
+
+pub fn paint_back(ui: &Ui, centre: egui::Pos2, colour: Color32) {
+    skip(ui, centre, colour, -1.0);
+}
+
+fn skip(ui: &Ui, centre: egui::Pos2, colour: Color32, way: f32) {
+    for x in [-7.0, 0.5] {
+        let points = [vec2(x * way, -5.0), vec2((x + 7.0) * way, 0.0), vec2(x * way, 5.0)].map(|offset| centre + offset);
+        ui.painter().add(egui::Shape::convex_polygon(points.into(), colour, Stroke::NONE));
+    }
 }
 
 pub fn paint_clock(ui: &Ui, centre: egui::Pos2, colour: Color32) {

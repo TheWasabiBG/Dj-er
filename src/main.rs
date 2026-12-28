@@ -9,7 +9,7 @@ mod theme;
 mod tools;
 mod welcome;
 
-use download::{plain_error, Format, Group, Options, Queue, Status, Video};
+use download::{Format, Group, Options, Player, Queue, Status, Video, plain_error};
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, ComboBox, CursorIcon, Modal, Frame, Id, Key, Label, Layout, Margin, Panel,
     ProgressBar, Rect, ResizeDirection, RichText, Role, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, ViewportCommand, WidgetInfo, pos2,
@@ -71,6 +71,7 @@ fn main() -> eframe::Result {
                 settings_error: false,
                 history_open: false,
                 clear_asked: false,
+                scrub: None,
             }))
         }),
     )
@@ -98,6 +99,8 @@ struct App {
     history_open: bool,
     /// The first of the two clicks that clear the history.
     clear_asked: bool,
+    /// Where the player's timeline is held, in seconds.
+    scrub: Option<f32>,
     dropped: Arc<Mutex<drop::Dropped>>,
 }
 
@@ -160,6 +163,7 @@ impl eframe::App for App {
         self.edit_dialog(ui, frame);
         self.settings_dialog(ui);
         self.history_dialog(ui);
+        self.player_dialog(ui);
         self.take_dropped(ui);
         self.show_welcome(ui);
         resize_window(ui);
@@ -190,7 +194,7 @@ impl App {
     }
 
     fn replay_welcome(&mut self, ui: &Ui) {
-        self.queue.listen(0); // No video has this id, so this only stops the one that plays.
+        self.queue.stop_listening();
         self.welcome = Some(Welcome::new(ui.input(|i| i.time)));
     }
 
@@ -304,10 +308,7 @@ impl App {
             input.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Link or search words"));
             self.link_error &= typed;
             let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            // A pasted link needs no extra click.
-            let pasted = input.changed() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-            // Pasted words may still be changed, so they are not searched for at once.
-            if clicked || enter || (pasted && !search && !self.input.trim().is_empty()) {
+            if clicked || enter {
                 self.add_links();
                 input.request_focus();
             }
@@ -505,7 +506,29 @@ impl App {
         self.history_open = !close;
     }
 
-    /// Adds what was dropped on the window, and says so while it is above it.
+    /// The player. Closing it stops the sound.
+    fn player_dialog(&mut self, ui: &Ui) {
+        let (player, video) = {
+            let mut state = self.queue.lock();
+            let player = state.listening.clone();
+            let video = player.as_ref().and_then(|player| state.video(player.id).cloned());
+            (player, video)
+        };
+        let rise = dialog_rise(ui, "player", player.is_some());
+        let (Some(player), Some(video)) = (player, video) else { return };
+        let close = dialog(ui, "player", "Listen", rise, |ui| {
+            player_content(ui, &self.queue, &player, &video, &mut self.scrub);
+            false
+        });
+        if close {
+            self.queue.stop_listening();
+            self.scrub = None;
+        } else if !player.paused {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Adds a dropped folder, puts a dropped link in the box, and says so while it is above it.
     fn take_dropped(&mut self, ui: &Ui) {
         let mut dropped = self.dropped.lock().unwrap();
         let (hovering, folders, text) = (dropped.hovering, std::mem::take(&mut dropped.folders), std::mem::take(&mut dropped.text));
@@ -514,8 +537,8 @@ impl App {
             self.add_folder(folder);
         }
         if !text.trim().is_empty() {
-            self.input = text;
-            self.add_links();
+            self.input = text.trim().to_owned();
+            self.link_error = false;
         }
         let shown = glide(ui, Id::unique("drop"), if hovering { 1.0 } else { 0.0 }, 0.15);
         if shown > 0.0 {
@@ -574,7 +597,7 @@ impl App {
                         }
                         for video in &group.videos {
                             let in_playlist = !group.title.is_empty();
-                            row(ui, video.id, |ui, rect| video_row(ui, rect, video, &self.folders, in_playlist, state.listening, &mut action));
+                            row(ui, video.id, |ui, rect| video_row(ui, rect, video, &self.folders, in_playlist, &mut action));
                         }
                     }
                     ui.add_space(8.0);
@@ -1039,7 +1062,6 @@ fn video_row(
     video: &Video,
     folders: &[Folder],
     in_playlist: bool,
-    listening: Option<(u64, bool)>,
     action: &mut Option<Action>,
 ) {
     let c = colours(ui);
@@ -1053,8 +1075,7 @@ fn video_row(
     if !video.thumbnail.is_empty() {
         egui::Image::new(&video.thumbnail).corner_radius(RADIUS_SMALL).show_loading_spinner(false).paint_at(ui, picture);
     }
-    let heard = listening.filter(|(id, _)| *id == video.id).map(|(_, started)| started);
-    if listen_button(ui, picture.center(), &video.title, heard) {
+    if listen_button(ui, picture.center(), &video.title) {
         *action = Some(Action::Listen(video.id));
     }
 
@@ -1110,27 +1131,108 @@ fn video_row(
     }
 }
 
-/// Plays the video's sound, or stops it. `heard` says whether it is this one, and whether its sound has started.
-fn listen_button(ui: &mut Ui, centre: egui::Pos2, title: &str, heard: Option<bool>) -> bool {
-    let c = colours(ui);
-    let label = if heard.is_some() { format!("Stop {title}") } else { format!("Listen to {title}") };
+/// Opens the player.
+fn listen_button(ui: &Ui, centre: egui::Pos2, title: &str) -> bool {
     let button = ui.interact(Rect::from_center_size(centre, vec2(32.0, 32.0)), ui.scope_id().with("listen"), Sense::click());
-    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
-    let size = glide(ui, button.id.with("size"), if button.hovered() || heard.is_some() { 16.0 } else { 13.0 }, 0.15);
-    if heard.is_some() {
-        ui.painter().circle_filled(centre, size, c.accent_bg);
-    } else {
-        ui.painter().circle_filled(centre, size, Color32::from_black_alpha(170));
-    }
-    match heard {
-        None => paint_play(ui, centre, Color32::WHITE),
-        Some(false) if ui.style().animation_time > 0.0 => {
-            ui.put(Rect::from_center_size(centre, vec2(16.0, 16.0)), egui::Spinner::new().size(16.0).color(c.on_accent));
-        }
-        Some(_) => paint_stop(ui, centre, c.on_accent),
-    }
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Listen to {title}")));
+    let size = glide(ui, button.id.with("size"), if button.hovered() { 16.0 } else { 13.0 }, 0.15);
+    ui.painter().circle_filled(centre, size, Color32::from_black_alpha(170));
+    paint_play(ui, centre, Color32::WHITE);
     focus_ring(ui, &button, 16);
-    button.on_hover_text(if heard.is_some() { "Stop" } else { "Listen" }).clicked()
+    button.on_hover_text("Listen").clicked()
+}
+
+/// How far the two buttons beside Play skip, in seconds.
+const SKIP: f32 = 10.0;
+
+/// The picture, the title, the timeline, and the buttons below it.
+fn player_content(ui: &mut Ui, queue: &Queue, player: &Player, video: &Video, scrub: &mut Option<f32>) {
+    let c = colours(ui);
+    let width = ui.available_width();
+    let (picture, _) = ui.allocate_exact_size(vec2(width, width * 9.0 / 16.0), Sense::hover());
+    ui.painter().rect_filled(picture, RADIUS, c.interactive);
+    if !video.thumbnail.is_empty() {
+        egui::Image::new(&video.thumbnail).corner_radius(RADIUS).show_loading_spinner(false).paint_at(ui, picture);
+    }
+    ui.add_space(8.0);
+    ui.add(Label::new(RichText::new(&video.title).font(medium(LG))).truncate());
+    if let Some(error) = &player.error {
+        error_line(ui, &plain_error(error));
+        let again = ui.add(Button::new("Try again").min_size(vec2(0.0, CONTROL)));
+        focus_ring(ui, &again, RADIUS);
+        if again.clicked() {
+            queue.listen(video.id);
+        }
+        return;
+    }
+
+    let mut at = scrub.unwrap_or(player.at);
+    let line = ui.add_enabled_ui(player.loaded && player.length > 0.0, |ui| {
+        ui.spacing_mut().slider_width = width;
+        ui.spacing_mut().interact_size.y = 24.0;
+        ui.visuals_mut().selection.bg_fill = c.accent_bg;
+        ui.visuals_mut().widgets.inactive.bg_fill = c.interactive;
+        let slider = egui::Slider::new(&mut at, 0.0..=player.length.max(1.0)).show_value(false).trailing_fill(true).step_by(1.0);
+        let slider = slider.handle_shape(egui::style::HandleShape::Circle);
+        let widgets = &mut ui.visuals_mut().widgets;
+        for widget in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            widget.fg_stroke = Stroke::NONE;
+            widget.expansion = 0.0;
+        }
+        ui.add(slider)
+    });
+    let line = line.inner;
+    // The slider draws its handle in the colour of the line, so an accent dot goes on top.
+    let track = line.rect.x_range().shrink(line.rect.height() / 2.5);
+    if player.loaded {
+        let x = egui::lerp(track.min..=track.max, (at / player.length.max(1.0)).clamp(0.0, 1.0));
+        ui.painter().circle_filled(pos2(x, line.rect.center().y), 8.0, c.accent_bg);
+    }
+    line.widget_info(|| WidgetInfo::slider(true, at as f64, "Place in the song"));
+    focus_ring(ui, &line, RADIUS_SMALL);
+    if line.dragged() {
+        *scrub = Some(at); // Goes there when it is let go.
+    } else if line.drag_stopped() || line.changed() {
+        *scrub = None;
+        queue.seek(at);
+    }
+    let (times, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+    let now = if player.loaded { clock(at) } else { "Loading".to_owned() };
+    let end = if !player.loaded && player.percent > 0.0 { format!("{:.0}%", player.percent) } else if player.loaded { clock(player.length) } else { video.duration.clone() };
+    ui.painter().text(times.left_center(), Align2::LEFT_CENTER, now, mono(XS), c.text_2);
+    ui.painter().text(times.right_center(), Align2::RIGHT_CENTER, end, mono(XS), c.text_2);
+
+    let (row, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
+    let side = |x: f32| Rect::from_center_size(row.center() + vec2(x, 0.0), vec2(CONTROL, CONTROL));
+    let play = ui.interact(Rect::from_center_size(row.center(), vec2(48.0, 48.0)), ui.scope_id().with("play"), Sense::click());
+    let label = if player.paused { "Play" } else { "Pause" };
+    play.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let fill = if play.hovered() { c.accent_bg.blend(c.hover) } else { c.accent_bg };
+    ui.painter().circle_filled(row.center(), 24.0, fill);
+    if !player.loaded && time(ui, 1.0) > 0.0 {
+        ui.put(Rect::from_center_size(row.center(), vec2(20.0, 20.0)), egui::Spinner::new().size(20.0).color(c.on_accent));
+    } else if player.paused {
+        paint_play(ui, row.center(), c.on_accent);
+    } else {
+        paint_pause(ui, row.center(), c.on_accent);
+    }
+    focus_ring(ui, &play, 24);
+    if play.on_hover_text(label).clicked() {
+        queue.pause_or_play();
+    }
+    if icon_button(ui, side(-64.0), "Back 10 seconds", true, paint_back) {
+        queue.seek(player.at - SKIP);
+    }
+    if icon_button(ui, side(64.0), "Forward 10 seconds", true, paint_forward) {
+        queue.seek(player.at + SKIP);
+    }
+}
+
+/// "3:07", or "1:02:07" from an hour.
+fn clock(seconds: f32) -> String {
+    let seconds = seconds as u32;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
 }
 
 /// One finished download. Returns true when its folder has to be shown.
@@ -1164,6 +1266,11 @@ mod tests {
         assert!(check("A", temp.display().to_string()).is_err());
         assert!(check("A", r"C:\no such folder".into()).is_err());
         assert!(check("A", "Windows".into()).is_err());
+    }
+
+    #[test]
+    fn a_clock_shows_hours_only_when_needed() {
+        assert_eq!([0.0, 187.9, 3727.0].map(super::clock), ["0:00", "3:07", "1:02:07"]);
     }
 
     #[test]

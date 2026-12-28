@@ -190,7 +190,13 @@ pub fn add_to_history(entry: &Entry) {
 
 /// Returns whether it worked.
 pub fn clear_history() -> bool {
-    save("history.txt", "")
+    save_history(&[])
+}
+
+/// Writes the whole history again. Returns whether it worked.
+pub fn save_history(history: &[Entry]) -> bool {
+    let text: String = history.iter().map(|entry| entry.write() + "\n").collect();
+    save("history.txt", &text)
 }
 
 fn save(file: &str, text: &str) -> bool {

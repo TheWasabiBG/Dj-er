@@ -37,7 +37,7 @@ Windows may say that it doesn't know the app, because it isn't signed. If you go
 ### Another server with Docker
 
 ```sh
-docker run -d --name djer -p 127.0.0.1:8080:8080 -v djer-data:/data -v djer-songs:/downloads ghcr.io/thewasabibg/djer:1.0.0
+docker run -d --name djer -p 127.0.0.1:8080:8080 -v djer-data:/data -v djer-songs:/downloads ghcr.io/thewasabibg/djer:1.1.0
 ```
 
 Then open `http://localhost:8080` on that computer.
@@ -47,9 +47,9 @@ Then open `http://localhost:8080` on that computer.
 
 ## How to use it
 
-1. **Choose a folder** on the left. That is where the next downloads go. On Windows, add any folder you like, and right-click one to edit it. On umbrelOS, **New folder** makes one in Files, Downloads, Djer.
-2. **Paste a link** in the box at the top, or type a song and choose **Search**. You can also drop a link on the window. Several links at once work too.
-3. **Listen** with the play button on a picture. Click it again to stop.
+1. **Choose a folder** on the left. That is where the next downloads go. On Windows, add any folder you like, and right-click one to edit it. On umbrelOS, **New folder** makes one in Files, Downloads, Djer, and a right click or the dots rename or delete it. Only an empty folder can be deleted.
+2. **Paste a link** in the box at the top, or type a song. Then choose **Add** or **Search**. You can also drop a link on the window to put it in the box. Several links at once work too.
+3. **Listen** with the play button on a picture. The player opens, where you can pause, skip 10 seconds back or forward, or go anywhere on the timeline. Closing it stops the sound.
 4. **Tick what you want.** A playlist arrives ticked, search results don't. The box beside the title ticks all of them.
 5. **Choose the format** beside the box at the top.
 6. **Choose Download.** You can add more while it works.

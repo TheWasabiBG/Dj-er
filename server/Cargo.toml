@@ -1,6 +1,6 @@
 [package]
 name = "djer-server"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 description = "Djer in the browser, for umbrelOS and other Linux servers"
